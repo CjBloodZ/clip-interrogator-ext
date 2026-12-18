@@ -1,0 +1,29 @@
+/* CLIP Interrogator model dropdowns: downloaded models bright, undownloaded muted */
+.gradio-dropdown.ci-model-dropdown ul.options li.item {
+    opacity: 0.48;
+    transition: opacity 0.12s ease, color 0.12s ease;
+}
+
+.dark .gradio-dropdown.ci-model-dropdown ul.options li.item {
+    color: #8b949e;
+}
+
+.gradio-dropdown.ci-model-dropdown ul.options li.item:hover,
+.gradio-dropdown.ci-model-dropdown ul.options li.item.active {
+    opacity: 0.85;
+}
+
+.gradio-dropdown.ci-model-dropdown ul.options li.item[aria-label^="\0025cf\000020"] {
+    opacity: 1;
+    font-weight: 600;
+    color: var(--body-text-color);
+}
+
+.dark .gradio-dropdown.ci-model-dropdown ul.options li.item[aria-label^="\0025cf\000020"] {
+    color: #ffffff;
+}
+
+.gradio-dropdown.ci-caption-dropdown ul.options li.item[aria-label="None (Tags only)"] {
+    opacity: 1;
+    color: var(--body-text-color);
+}

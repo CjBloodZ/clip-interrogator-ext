@@ -1,6 +1,7 @@
 import base64
 import csv
 import gc
+import json
 import os
 from io import BytesIO
 
@@ -12,16 +13,20 @@ from clip_interrogator import Config, Interrogator
 from clip_interrogator.clip_interrogator import CAPTION_MODELS, LabelTable
 from fastapi import FastAPI
 from fastapi.exceptions import HTTPException
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import try_to_load_from_cache
 from PIL import Image
 from pydantic import BaseModel, Field
 
 from backend import memory_management
 from modules import devices, infotext_utils, paths_internal, script_callbacks, shared
 
-__version__ = "0.3.0-forge-neo"
+__version__ = "0.3.1-forge-neo"
 
 ci: Interrogator | None = None
 low_vram = False
+
+DOWNLOADED_PREFIX = "● "
 
 CAPTION_MODEL_CHOICES = ["blip-large", "blip-base", "git-large-coco", "blip2-2.7b", "None (Tags only)"]
 
@@ -281,6 +286,139 @@ def get_models() -> list[str]:
     return [f"{m}/{p}" for m, p in open_clip.list_pretrained() if "/" not in m and "/" not in p]
 
 
+def _hf_cache_dirs() -> list[str]:
+    candidates: list[str] = []
+    for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(val)
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        candidates.extend((hf_home, os.path.join(hf_home, "hub")))
+    try:
+        from modules_forge.shared import diffusers_dir
+
+        if diffusers_dir:
+            candidates.append(diffusers_dir)
+    except Exception:
+        pass
+    if hf_constants.HF_HUB_CACHE:
+        candidates.append(hf_constants.HF_HUB_CACHE)
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for path in candidates:
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm not in seen and os.path.isdir(path):
+            seen.add(norm)
+            unique.append(path)
+    return unique
+
+
+def _cached_hf_file(repo_id: str, filename: str, cache_dirs: list[str]) -> str | None:
+    for cdir in cache_dirs:
+        try:
+            hit = try_to_load_from_cache(repo_id=repo_id, filename=filename, cache_dir=cdir)
+        except Exception:
+            continue
+        if isinstance(hit, str) and os.path.isfile(hit):
+            return hit
+    return None
+
+
+def _weight_filename_candidates(filename: str) -> tuple[str, ...]:
+    if not filename or filename == "open_clip_pytorch_model.bin":
+        return ("open_clip_model.safetensors", "open_clip_pytorch_model.bin")
+    if filename.endswith((".bin", ".pth")):
+        return (f"{filename[:-4]}.safetensors", filename)
+    return (filename,)
+
+
+def _is_clip_downloaded(model_spec: str, cache_dirs: list[str]) -> bool:
+    try:
+        model_name, pretrained = model_spec.split("/", 1)
+        cfg = open_clip.get_pretrained_cfg(model_name, pretrained) or {}
+    except Exception:
+        return False
+
+    local_file = cfg.get("file")
+    if local_file and os.path.isfile(local_file):
+        return True
+
+    hf_hub = cfg.get("hf_hub", "")
+    if hf_hub:
+        repo_id, filename = os.path.split(hf_hub)
+        return any(_cached_hf_file(repo_id, cand, cache_dirs) for cand in _weight_filename_candidates(filename))
+
+    url = cfg.get("url", "")
+    if url:
+        clip_cache = os.path.expanduser("~/.cache/clip")
+        return os.path.isfile(os.path.join(clip_cache, os.path.basename(url.split("?")[0])))
+    return False
+
+
+def _is_caption_downloaded(caption_model_name: str, cache_dirs: list[str]) -> bool:
+    repo_id = CAPTION_MODELS.get(caption_model_name)
+    if not repo_id:
+        return False
+    if not _cached_hf_file(repo_id, "config.json", cache_dirs):
+        return False
+    for single_file in ("model.safetensors", "pytorch_model.bin"):
+        if _cached_hf_file(repo_id, single_file, cache_dirs):
+            return True
+    for index_file in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        index_path = _cached_hf_file(repo_id, index_file, cache_dirs)
+        if not index_path:
+            continue
+        try:
+            with open(index_path, "r", encoding="utf-8") as f:
+                shards = set(json.load(f).get("weight_map", {}).values())
+        except Exception:
+            continue
+        if shards and all(_cached_hf_file(repo_id, shard, cache_dirs) for shard in shards):
+            return True
+    return False
+
+
+def get_clip_dropdown_choices() -> list[tuple[str, str]]:
+    cache_dirs = _hf_cache_dirs()
+    downloaded: list[tuple[str, str]] = []
+    remote: list[tuple[str, str]] = []
+    for model_spec in get_models():
+        if _is_clip_downloaded(model_spec, cache_dirs):
+            downloaded.append((f"{DOWNLOADED_PREFIX}{model_spec}", model_spec))
+        else:
+            remote.append((model_spec, model_spec))
+    return downloaded + remote
+
+
+def get_caption_dropdown_choices() -> list[tuple[str, str]]:
+    cache_dirs = _hf_cache_dirs()
+    downloaded: list[tuple[str, str]] = []
+    remote: list[tuple[str, str]] = []
+    special: list[tuple[str, str]] = []
+    for choice in CAPTION_MODEL_CHOICES:
+        if choice.startswith("None"):
+            special.append((choice, choice))
+        elif _is_caption_downloaded(choice, cache_dirs):
+            downloaded.append((f"{DOWNLOADED_PREFIX}{choice}", choice))
+        else:
+            remote.append((choice, choice))
+    return downloaded + remote + special
+
+
+def refresh_model_dropdowns(p_clip: str, p_cap: str, a_clip: str, b_clip: str, b_cap: str):
+    clip_choices = get_clip_dropdown_choices()
+    caption_choices = get_caption_dropdown_choices()
+    return (
+        gr.update(choices=clip_choices, value=p_clip),
+        gr.update(choices=caption_choices, value=p_cap),
+        gr.update(choices=clip_choices, value=a_clip),
+        gr.update(choices=clip_choices, value=b_clip),
+        gr.update(choices=caption_choices, value=b_cap),
+    )
+
+
 def about_tab():
     gr.Markdown("## CLIP Interrogator (Forge Neo Edition)")
     gr.Markdown("*Analyze images with CLIP + BLIP embeddings for style/artist/tag matching, ideal for SD1.5 / SDXL art styles.*")
@@ -315,7 +453,12 @@ def analyze_tab():
         with gr.Row():
             image = gr.Image(type="pil", label="Image")
             with gr.Column():
-                model = gr.Dropdown(get_models(), value="ViT-L-14/openai", label="CLIP Model")
+                model = gr.Dropdown(
+                    get_clip_dropdown_choices(),
+                    value="ViT-L-14/openai",
+                    label="CLIP Model",
+                    elem_classes=["ci-model-dropdown"],
+                )
                 with gr.Row():
                     button = gr.Button("Analyze", variant="primary")
                     unload_button = gr.Button("Unload")
@@ -325,8 +468,9 @@ def analyze_tab():
             movement = gr.Label(label="Movement", num_top_classes=5)
             trending = gr.Label(label="Trending", num_top_classes=5)
             flavor = gr.Label(label="Flavor", num_top_classes=5)
-    button.click(image_analysis, inputs=[image, model], outputs=[medium, artist, movement, trending, flavor])
+    click_evt = button.click(image_analysis, inputs=[image, model], outputs=[medium, artist, movement, trending, flavor])
     unload_button.click(unload, inputs=[], outputs=[])
+    return model, click_evt
 
 
 def batch_tab():
@@ -398,8 +542,18 @@ def batch_tab():
         with gr.Row():
             folder = gr.Textbox(label="Images folder", value="", interactive=True)
         with gr.Row():
-            clip_model = gr.Dropdown(get_models(), value="ViT-L-14/openai", label="CLIP Model")
-            caption_model = gr.Dropdown(CAPTION_MODEL_CHOICES, value="blip-large", label="Caption Model")
+            clip_model = gr.Dropdown(
+                get_clip_dropdown_choices(),
+                value="ViT-L-14/openai",
+                label="CLIP Model",
+                elem_classes=["ci-model-dropdown"],
+            )
+            caption_model = gr.Dropdown(
+                get_caption_dropdown_choices(),
+                value="blip-large",
+                label="Caption Model",
+                elem_classes=["ci-model-dropdown", "ci-caption-dropdown"],
+            )
             mode = gr.Radio(["caption", "best", "fast", "classic", "negative"], label="Prompt Mode", value="fast")
             output_mode = gr.Dropdown(BATCH_OUTPUT_MODES, value=BATCH_OUTPUT_MODES[0], label="Output Mode")
         with gr.Row():
@@ -407,8 +561,9 @@ def batch_tab():
             interrupt = gr.Button("Interrupt")
         status = gr.Textbox(label="Status", value="", interactive=False)
 
-    button.click(batch_process, inputs=[folder, clip_model, caption_model, mode, output_mode], outputs=[status])
+    click_evt = button.click(batch_process, inputs=[folder, clip_model, caption_model, mode, output_mode], outputs=[status])
     interrupt.click(fn=lambda: shared.state.interrupt(), inputs=[], outputs=[])
+    return clip_model, caption_model, click_evt
 
 
 def prompt_tab():
@@ -417,8 +572,18 @@ def prompt_tab():
             image = gr.Image(type="pil", label="Image")
             with gr.Column():
                 mode = gr.Radio(["best", "fast", "classic", "negative"], label="Mode", value="best")
-                clip_model = gr.Dropdown(get_models(), value="ViT-L-14/openai", label="CLIP Model")
-                caption_model = gr.Dropdown(CAPTION_MODEL_CHOICES, value="blip-large", label="Caption Model (or None for fast tags)")
+                clip_model = gr.Dropdown(
+                    get_clip_dropdown_choices(),
+                    value="ViT-L-14/openai",
+                    label="CLIP Model",
+                    elem_classes=["ci-model-dropdown"],
+                )
+                caption_model = gr.Dropdown(
+                    get_caption_dropdown_choices(),
+                    value="blip-large",
+                    label="Caption Model (or None for fast tags)",
+                    elem_classes=["ci-model-dropdown", "ci-caption-dropdown"],
+                )
         prompt = gr.Textbox(label="Prompt", lines=4)
     with gr.Row():
         button = gr.Button("Generate", variant="primary")
@@ -426,7 +591,7 @@ def prompt_tab():
     with gr.Row():
         buttons = infotext_utils.create_buttons(["txt2img", "img2img", "inpaint", "extras"])
 
-    button.click(image_to_prompt, inputs=[image, mode, clip_model, caption_model], outputs=[prompt])
+    click_evt = button.click(image_to_prompt, inputs=[image, mode, clip_model, caption_model], outputs=[prompt])
     unload_button.click(unload, inputs=[], outputs=[])
 
     for tabname, btn in buttons.items():
@@ -438,6 +603,7 @@ def prompt_tab():
                 source_image_component=image,
             )
         )
+    return clip_model, caption_model, click_evt
 
 
 def add_tab():
@@ -451,13 +617,17 @@ def add_tab():
 
     with gr.Blocks(analytics_enabled=False) as ui:
         with gr.Tab("Prompt"):
-            prompt_tab()
+            p_clip, p_cap, p_evt = prompt_tab()
         with gr.Tab("Analyze"):
-            analyze_tab()
+            a_clip, a_evt = analyze_tab()
         with gr.Tab("Batch"):
-            batch_tab()
+            b_clip, b_cap, b_evt = batch_tab()
         with gr.Tab("About"):
             about_tab()
+
+        dropdowns = [p_clip, p_cap, a_clip, b_clip, b_cap]
+        for evt in (p_evt, a_evt, b_evt):
+            evt.then(refresh_model_dropdowns, inputs=dropdowns, outputs=dropdowns, show_progress=False)
 
     return [(ui, "Interrogator", "interrogator")]
 
