@@ -1,17 +1,15 @@
-# CLIP Interrogator extension for Stable Diffusion WebUI
+# CLIP Interrogator extension for Stable Diffusion WebUI (Forge Neo)
 
-This extension adds a tab for [CLIP Interrogator](https://github.com/pharmapsychotic/clip-interrogator)
+![CLIP Interrogator Preview](preview.jpg)
 
-
-
-![Interrogator tab screenshot](https://github.com/pharmapsychotic/clip-interrogator-ext/raw/main/images/prompt_tab.png)
+Based on [pharmapsychotic/clip-interrogator-ext](https://github.com/pharmapsychotic/clip-interrogator-ext) and [CLIP Interrogator](https://github.com/pharmapsychotic/clip-interrogator), adapted for **Stable Diffusion WebUI Forge - Neo**.
 
 
 ## Installing
 
 * Go to extensions tab
 * Click "Install from URL" sub tab
-* Paste `https://github.com/pharmapsychotic/clip-interrogator-ext` and click Install
+* Paste `https://github.com/CjBloodZ/clip-interrogator-ext` and click Install
 * Check in your terminal window if there are any errors (if so let me know!)
 * Restart the Web UI and you should see a new **Interrogator** tab
 
